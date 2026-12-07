@@ -34,7 +34,7 @@ inventory = initialize_inventory()
 # Console instance to reuse
 console = Console()
 
-def devices_table(devices: List[Dist], title: str = "Network Inventory Devices") -> Table:
+def devices_table(devices: List[Dict], title: str = "Network Inventory Devices") -> Table:
     """
     Create a Rich table for displaying devices
     

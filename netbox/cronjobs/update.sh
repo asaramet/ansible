@@ -23,6 +23,7 @@ python3 sql_scripts/netbox_to_db_sync.py sync --dry-run --server ${server}
 python3 sql_scripts/netbox_to_db_sync.py sync --server ${server}
 
 # Collect data from config files
+rm -rf -- ./data/{aruba_*,hpe_*,procurve_*,cisco,raw,yaml}
 ansible-playbook playbooks/0.new_sync.yaml | tee ${logs_folder}/sync_data.logs &&
 python3 pyyaml/sort_data.py | tee ${logs_folder}/sync_data.logs  &&
 
