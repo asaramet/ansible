@@ -200,7 +200,7 @@ def debug_multiple():
         #"procurve-single",
         #"procurve-modular",
 
-        #"aruba_6100",
+        "aruba_6100",
         "aruba_6300",
         "aruba_8320"
     ]
