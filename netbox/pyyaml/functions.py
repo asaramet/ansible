@@ -202,6 +202,7 @@ def _debug(function: callable, *args, **kwargs) -> None:
 
 if __name__ == "__main__":
     #_debug(serial_numbers_yaml)
+    _debug(serial_numbers_yaml)
     #_debug(serial_numbers, 'inventory_number')
     #_debug(serial_numbers, 'inventory_number')
     #_debug(serial_numbers, inactive_only = True)
@@ -233,9 +234,9 @@ if __name__ == "__main__":
 
     data_dir = project_dir.joinpath("data")
 
-    for data_folder in data_folders:
-        folder = data_dir.joinpath(data_folder)
-        for f in folder.iterdir(): 
-            if f.is_file():
-                print(f)
-                _debug(get_ip_address, f)
+#    for data_folder in data_folders:
+#        folder = data_dir.joinpath(data_folder)
+#        for f in folder.iterdir(): 
+#            if f.is_file():
+#                print(f)
+#                _debug(get_ip_address, f)

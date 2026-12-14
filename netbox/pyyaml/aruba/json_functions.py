@@ -116,6 +116,7 @@ def devices_json(config_files, device_type_slags, tags):
     data = {'devices': [], 'chassis': []}
     serials = serial_numbers()
     asset_tags = serial_numbers('inventory_number')
+    devices_models = serial_numbers('type') # get the device 'type' value instead of 'serial_number'
 
     for t_file in config_files:
         hostname = get_hostname(t_file)
@@ -132,7 +133,7 @@ def devices_json(config_files, device_type_slags, tags):
         if '0' in hostname:
             hostname = hostname['0']
             d_label = device_type_slags[get_switch_type(t_file)]
-            serial = serials.get(hostname)
+            serial = serials.get(hostname) if d_label == devices_models.get(hostname) else None
             asset_tag = asset_tags.get(hostname)
 
             data['devices'].append({
@@ -156,7 +157,7 @@ def devices_json(config_files, device_type_slags, tags):
         for h_name in hostname.values():
             vc_position = int(h_name[-1])
             vc_priority = 255 if vc_position == 1 else 128 if vc_position == 2 else 64
-            serial = serials.get(h_name)
+            serial = serials.get(h_name) if d_label == devices_models.get(h_name) else None
             asset_tag = asset_tags.get(h_name)
 
             data['devices'].append({
@@ -771,8 +772,8 @@ if __name__ == "__main__":
         #"procurve_single",
         #"procurve_modular",
 
-        #"aruba_6100",
-        "aruba_6300",
+        "aruba_6100",
+        #"aruba_6300",
     ]
 
     from std_functions import project_dir
