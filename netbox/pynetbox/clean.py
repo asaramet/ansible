@@ -15,7 +15,7 @@ Supports:
     - Deleting the devices that fail the checks
 '''
 
-import logging
+import logging, re
 from typing import Optional, Tuple, Any
 
 from pynetbox.core.api import Api as NetBoxApi
@@ -28,57 +28,176 @@ from pynetbox_functions import (
 # Get logger
 logger = logging.getLogger(__name__)
 
-def _check_device_type(nb_session:NetBoxApi, device_dict: dict, existing_device: object) -> Optional[str]:
-    """
-    Check if the required device type is the same as the device in the NetBox.
+_VC_POS_PATTERN = re.compile(r"\{vc_position(?::([^}]+))?\}")
+_MEMBER_ONE_PATTERN = re.compile(r"^((?:.*\D)?)1/(\d+(?:/\d+)*)$")
+_ACTUAL_MEMBER_PATTERN = re.compile(r"^(?:.*\D)?([1-9]\d*)/\d+(?:/\d+)*$")
 
-    Args:
-        - device_dict: device data that has to be added to NetBox
-        - existing_device: existing device object on the platform, with the same hostname
+def _infer_vc_position(existing_device: object, actual_names: set[str]) -> Optional[int]:
+    """Return NetBox vc_position if set; otherwise infer a single stack member index from actual interfaces."""
+    vc_position = getattr(existing_device, "vc_position", None)
+    if vc_position is not None:
+        return vc_position
+
+    # Only infer when all member-numbered interfaces share one stack number (avoids multi-slot chassis)
+    found_members = {
+        int(m.group(1))
+        for name in actual_names
+        if (m := _ACTUAL_MEMBER_PATTERN.match(name))
+    }
+    if len(found_members) == 1:
+        return next(iter(found_members))
+
+    return None
+
+def _resolve_template_name(template_name: str, vc_position: Optional[int]) -> str:
+    """
+    Resolve {vc_position} placeholders, or shift hardcoded member-1 interface names
+    (e.g. GigabitEthernet1/0/1 -> GigabitEthernet2/0/1) when vc_position != 1.
+    """
+    if _VC_POS_PATTERN.search(template_name):
+        def _replace(match: re.Match) -> str:
+            if vc_position is not None:
+                return str(vc_position)
+            default = match.group(1)
+            return default if default is not None else match.group(0)
+
+        return _VC_POS_PATTERN.sub(_replace, template_name)
+
+    if vc_position is not None and vc_position != 1:
+        return _MEMBER_ONE_PATTERN.sub(rf"\g<1>{vc_position}/\g<2>", template_name)
+
+    return template_name
+
+def _is_already_decommissioned(
+    nb_session: NetBoxApi,
+    hostname: str,
+    new_device_type: Optional[str],
+    new_serial: Optional[str],
+) -> Optional[str]:
+    """
+    Check if the incoming device matches a device that is already decommissioned.
 
     Returns:
-        Existing device name if it has to be modified or None if not.
+        The matching decommissioned device's name if found, otherwise None.
     """
-    # Asset the device type
-    if existing_device.device_type.slug == device_dict.get('device_type'):
+    # 1. Check for an existing '{hostname}-decom' record of the same device type
+    decom_candidates = nb_session.dcim.devices.filter(
+        name=f"{hostname}-decom",
+        status="decommissioning",
+    )
+    for dev in decom_candidates:
+        dev_type = getattr(dev.device_type, "slug", None)
+        dev_serial = (getattr(dev, "serial", None) or "").strip() or None
+        if dev_type == new_device_type and (new_serial is None or new_serial == dev_serial):
+            return dev.name
+
+    # 2. If incoming device has a serial, check if that serial is already decommissioned
+    if new_serial:
+        serial_candidates = nb_session.dcim.devices.filter(
+            serial=new_serial,
+            status="decommissioning",
+        )
+        for dev in serial_candidates:
+            return dev.name
+
+    return None
+
+def _check_device_type(
+    nb_session: NetBoxApi,
+    device_dict: dict,
+    existing_device: object,
+) -> Optional[str]:
+    """
+    Compare an incoming device against an existing NetBox device with the same hostname.
+
+    - Skips the change if the incoming device matches an already-decommissioned record.
+    - Decommissions and renames the existing device on a genuine type or serial change.
+    - Validates template interfaces when type and serial match, deleting if incomplete.
+    """
+    hostname = existing_device.name
+
+    old_device_type = getattr(existing_device.device_type, "slug", None)
+    new_device_type = device_dict.get("device_type")
+    if isinstance(new_device_type, dict):
+        new_device_type = new_device_type.get("slug")
+
+    old_serial = (getattr(existing_device, "serial", None) or "").strip() or None
+    new_serial = (device_dict.get("serial") or "").strip() or None
+
+    type_mismatch = old_device_type != new_device_type
+    serial_mismatch = (new_serial is not None) and (new_serial != old_serial)
+
+    # 1. Hardware upgrade / replacement
+    if type_mismatch or serial_mismatch:
+        # Guard against stale data re-introducing an already-decommissioned device
+        prior_decom = _is_already_decommissioned(
+            nb_session, hostname, new_device_type, new_serial
+        )
+        if prior_decom:
+            logger.warning(
+                f"Ignoring stale hardware change for {hostname} "
+                f"({old_device_type} -> {new_device_type}, serial: {old_serial} -> {new_serial}): "
+                f"incoming device matches already-decommissioned '{prior_decom}'."
+            )
+            return None
+
+        decom_name = old_serial if old_serial else f"{hostname}-decom"
+        logger.info(
+            f"Hardware change detected for {hostname} "
+            f"(type: {old_device_type} -> {new_device_type}, "
+            f"serial: {old_serial} -> {new_serial}). "
+            f"Decommissioning as '{decom_name}'."
+        )
+
+        # Remove any pre-existing duplicate holding the target decom_name
+        duplicates = nb_session.dcim.devices.filter(name=decom_name)
+        for dup in duplicates:
+            if dup.id != existing_device.id:
+                logger.info(
+                    f"Deleting existing duplicate device '{decom_name}' (ID: {dup.id})."
+                )
+                _delete_netbox_obj(dup)
+
+        existing_device.name = decom_name
+        existing_device.status = "decommissioning"
+        existing_device.save()
+        return existing_device.name
+
+    # 2. Same device type & serial: validate interfaces against the device type template
+    logger.info(
+        f"Device type and serial match for {hostname} ({old_device_type}). "
+        "Checking template interfaces..."
+    )
+
+    actual_interfaces = list(
+        nb_session.dcim.interfaces.filter(device_id=existing_device.id)
+    )
+    actual_names = {iface.name for iface in actual_interfaces}
+
+    templates = list(
+        nb_session.dcim.interface_templates.filter(
+            device_type_id=existing_device.device_type.id
+        )
+    )
+    vc_position = _infer_vc_position(existing_device, actual_names)
+    expected_names = {
+        _resolve_template_name(tpl.name, vc_position) for tpl in templates
+    }
+
+    missing_interfaces = expected_names - actual_names
+
+    if not missing_interfaces:
+        logger.info(
+            f"All {len(expected_names)} template interfaces exist on {hostname}. Keeping device."
+        )
         return None
 
-    hostname = existing_device.name
-    logger.info(f"Found conflicting device type {hostname}")
-    logger.info("Checking for interfaces...")
-
-    # 1. Fetch expected interface count for this specific device type on the fly
-    templates = nb_session.dcim.interface_templates.filter(device_type_id=existing_device.device_type.id)
-    expected_interface_count = len(list(templates)) if templates else 0
-
-    # 2. Get the actual interfaces currently on the device
-    all_actual_interfaces = list(nb_session.dcim.interfaces.filter(device_id=existing_device.id))
-
-    # 3. Filter out VLANs/Virtual interfaces
-    physical_interfaces = [
-        iface for iface in all_actual_interfaces 
-        if getattr(iface.type, 'value', '') != 'virtual'
-    ]
-    actual_interface_count = len(physical_interfaces)
-
     logger.info(
-        f"Interface count: Expected {expected_interface_count} (template), " 
-        f"Found {actual_interface_count} (physical).")
-
-    # 4. Compare and execute logic
-    if actual_interface_count == expected_interface_count:
-        # Update device hostname to its SN and decommission it
-        new_name = existing_device.serial if existing_device.serial else f"{hostname}-decom"
-        logger.info(f"Interface counts match. Renaming {hostname} to {new_name} and setting status to 'decommissioning'.")
-        
-        existing_device.name = new_name
-        existing_device.status = 'decommissioning'
-        existing_device.save()
-    else:
-        logger.info(f"Interface count mismatch. Deleting {hostname}.")
-        _delete_netbox_obj(existing_device)
-
-    return existing_device.name
+        f"Template mismatch on {hostname}: missing {len(missing_interfaces)} interface(s) "
+        f"({sorted(missing_interfaces)}). Deleting device for recreation."
+    )
+    _delete_netbox_obj(existing_device)
+    return hostname
 
 def clean(nb_session: NetBoxApi, data: dict) -> list[str]:
     """

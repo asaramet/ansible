@@ -270,6 +270,14 @@ def _build_update_payload(
         changes = {'id': existing_switch.id}
         has_changes = False
         
+        # Check device type - only update if device type model is the same
+        old_device_type = getattr(existing_switch.device_type, 'slug', None)
+        new_device_type = switch_dict.get('device_type') 
+
+        if new_device_type != old_device_type:
+            logger.debug(f"{existing_switch.name}: Device types do not match: {old_device_type} is not {new_device_type}")
+            return None
+
         # Check serial number - only update if new serial is not null/empty
         new_serial = switch_dict.get('serial')
         old_serial = getattr(existing_switch, 'serial', '') or ''
@@ -297,9 +305,9 @@ def _build_update_payload(
             has_changes = True
         
         # Check device type
-        if dependencies.get('device_type') != getattr(existing_switch.device_type, 'id', None):
-            changes['device_type'] = dependencies['device_type']
-            has_changes = True
+#        if dependencies.get('device_type') != getattr(existing_switch.device_type, 'id', None):
+#            changes['device_type'] = dependencies['device_type']
+#            has_changes = True
         
         # Check site
         if dependencies.get('site') != getattr(existing_switch.site, 'id', None):
@@ -613,9 +621,9 @@ def switches(nb_session: NetBoxApi, data: dict) -> list:
 
 if __name__ == '__main__':
     from pynetbox_functions import _main
-    _main("Add or update switches on a NetBox server", switches)
+    #_main("Add or update switches on a NetBox server", switches)
 
-    #from pynetbox_functions import _debug
+    from pynetbox_functions import _debug
     #_debug(switches)
-    #_debug(_categorize_switches, "devices")u 
+    _debug(_categorize_switches, "devices")
 

@@ -990,7 +990,7 @@ def _debug(function: callable, data_dict = None, data_list = None, **kwargs) -> 
 #        "hpe_8_ports.yaml",
 #        "hpe_24_ports.yaml",
 
-#        "aruba_8_ports.yaml",
+        "aruba_8_ports.yaml",
 #        "aruba_12_ports.yaml",
 #        "aruba_48_ports.yaml",
 
