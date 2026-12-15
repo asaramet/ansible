@@ -32,13 +32,13 @@ _VC_POS_PATTERN = re.compile(r"\{vc_position(?::([^}]+))?\}")
 _MEMBER_ONE_PATTERN = re.compile(r"^((?:.*\D)?)1/(\d+(?:/\d+)*)$")
 _ACTUAL_MEMBER_PATTERN = re.compile(r"^(?:.*\D)?([1-9]\d*)/\d+(?:/\d+)*$")
 
+
 def _infer_vc_position(existing_device: object, actual_names: set[str]) -> Optional[int]:
     """Return NetBox vc_position if set; otherwise infer a single stack member index from actual interfaces."""
     vc_position = getattr(existing_device, "vc_position", None)
     if vc_position is not None:
         return vc_position
 
-    # Only infer when all member-numbered interfaces share one stack number (avoids multi-slot chassis)
     found_members = {
         int(m.group(1))
         for name in actual_names
@@ -49,10 +49,16 @@ def _infer_vc_position(existing_device: object, actual_names: set[str]) -> Optio
 
     return None
 
-def _resolve_template_name(template_name: str, vc_position: Optional[int]) -> str:
+def _resolve_template_name(
+    template_name: str,
+    vc_position: Optional[int],
+    prefix_numeric_ports: bool = False,
+) -> str:
     """
-    Resolve {vc_position} placeholders, or shift hardcoded member-1 interface names
-    (e.g. GigabitEthernet1/0/1 -> GigabitEthernet2/0/1) when vc_position != 1.
+    Resolve template interface names for stacked/VC devices:
+    1. Expand {vc_position} / {vc_position:<default>} placeholders.
+    2. Prefix bare numeric ports (e.g. '1' -> '7/1', '1/1') on stacked switches.
+    3. Shift hardcoded member-1 prefixes (e.g. 'GigabitEthernet1/0/1' -> '2/0/1').
     """
     if _VC_POS_PATTERN.search(template_name):
         def _replace(match: re.Match) -> str:
@@ -62,6 +68,9 @@ def _resolve_template_name(template_name: str, vc_position: Optional[int]) -> st
             return default if default is not None else match.group(0)
 
         return _VC_POS_PATTERN.sub(_replace, template_name)
+
+    if vc_position is not None and prefix_numeric_ports and template_name.isdigit():
+        return f"{vc_position}/{template_name}"
 
     if vc_position is not None and vc_position != 1:
         return _MEMBER_ONE_PATTERN.sub(rf"\g<1>{vc_position}/\g<2>", template_name)
@@ -180,8 +189,13 @@ def _check_device_type(
         )
     )
     vc_position = _infer_vc_position(existing_device, actual_names)
+    prefix_numeric_ports = (
+        vc_position is not None
+        and any(name.startswith(f"{vc_position}/") for name in actual_names)
+    )
     expected_names = {
-        _resolve_template_name(tpl.name, vc_position) for tpl in templates
+        _resolve_template_name(tpl.name, vc_position, prefix_numeric_ports) 
+        for tpl in templates
     }
 
     missing_interfaces = expected_names - actual_names

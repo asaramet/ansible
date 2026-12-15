@@ -5,8 +5,9 @@ Interface management functions for NetBox
 Handles creation, update, and deletion of device interfaces with VLAN assignments
 """
 
-import logging
+import logging, re
 from typing import Optional
+from collections import Counter
 from pynetbox.core.api import Api as NetBoxApi
 
 # Import the standard delete function from pynetbox_functions
@@ -61,6 +62,11 @@ def interfaces(nb_session: NetBoxApi, data: dict[str, list[dict]]) -> None:
     if 'delete_interfaces' in data and data['delete_interfaces']:
         logger.info("=== Starting interface deletion ===")
         _delete_interfaces(nb_session, data['delete_interfaces'])
+
+    # Step 1.5: Recreate full set of default interfaces from DeviceType templates
+    if data.get('delete_interfaces') or data.get('device_interfaces'):
+        logger.info("=== Ensuring default interfaces from device templates ===")
+        _ensure_template_interfaces(nb_session, data)
     
     # Step 2: Create or update interfaces
     if 'device_interfaces' in data and data['device_interfaces']:
@@ -68,6 +74,142 @@ def interfaces(nb_session: NetBoxApi, data: dict[str, list[dict]]) -> None:
         _process_device_interfaces(nb_session, data)
     
     logger.info("=== Interface management completed ===")
+
+def _resolve_stack_prefix(device, device_interfaces: list[dict]) -> Optional[str]:
+    """
+    Determine the stack member prefix (e.g., '1', '2', '10') for a device.
+    Ignores 0 and uses majority vote across device_interfaces so a single
+    0/x port cannot hijack the prefix.
+    """
+    vc_pos = getattr(device, 'vc_position', None)
+    if vc_pos is not None and int(vc_pos) > 0:
+        logger.debug(f"{device.name}: stack prefix '{vc_pos}' from vc_position")
+        return str(vc_pos)
+
+    prefixes = Counter()
+    for entry in device_interfaces:
+        if entry.get('hostname') == device.name:
+            iface_name = str(entry.get('interface', ''))
+            match = re.match(r'^(\d+)/', iface_name)
+            if match and int(match.group(1)) > 0:
+                prefixes[match.group(1)] += 1
+
+    if prefixes:
+        prefix = prefixes.most_common(1)[0][0]
+        logger.debug(
+            f"{device.name}: stack prefix '{prefix}' inferred from device_interfaces ({dict(prefixes)})"
+        )
+        return prefix
+
+    return None
+
+def _build_interface_name(template, stack_prefix: Optional[str]) -> str:
+    """
+    Generate the target interface name from a NetBox InterfaceTemplate.
+    Leaves management-only or already-prefixed interfaces untouched.
+    """
+    raw_name = template.name
+
+    # Skip prefixing for OOB/management ports or templates that already contain '/'
+    if not stack_prefix or template.mgmt_only or '/' in raw_name:
+        return raw_name
+
+    return f"{stack_prefix}/{raw_name}"
+
+def _ensure_template_interfaces(
+    nb_session: NetBoxApi,
+    data: dict[str, list[dict]],
+    target_hostnames: Optional[list[str]] = None,
+) -> None:
+    """
+    Create missing default interfaces from each device's NetBox DeviceType
+    InterfaceTemplates, applying stack prefixes where applicable.
+    """
+    device_interfaces = data.get('device_interfaces', [])
+    delete_interfaces = data.get('delete_interfaces', [])
+    tagged_vlans = data.get('tagged_vlans', [])
+
+    # Collect all hostnames involved across the data sections
+    if target_hostnames is None:
+        hostnames_set = set()
+        for section in (delete_interfaces, device_interfaces, tagged_vlans):
+            for entry in section:
+                if entry.get('hostname'):
+                    hostnames_set.add(entry['hostname'])
+        target_hostnames = list(hostnames_set)
+
+    if not target_hostnames:
+        logger.info("No target devices found for template interface creation")
+        return
+
+    # Reuse your existing caching helpers
+    cached_devices = _cache_devices(nb_session, target_hostnames)
+    if not cached_devices:
+        return
+
+    device_ids = [d.id for d in cached_devices.values()]
+    cached_interfaces = _cache_interfaces_by_device(nb_session, device_ids)
+
+    # Fetch InterfaceTemplates once per unique device_type_id
+    device_type_ids = list({
+        d.device_type.id for d in cached_devices.values() if d.device_type
+    })
+    templates_by_type: dict[int, list] = {}
+    for dt_id in device_type_ids:
+        templates_by_type[dt_id] = list(
+            nb_session.dcim.interface_templates.filter(device_type_id=dt_id)
+        )
+
+    create_payloads = []
+
+    for hostname, device in cached_devices.items():
+        if not device.device_type:
+            logger.warning(f"Device {hostname} has no device_type, skipping templates")
+            continue
+
+        templates = templates_by_type.get(device.device_type.id, [])
+        if not templates:
+            logger.debug(f"No interface templates found for {hostname} (type {device.device_type.model})")
+            continue
+
+        stack_prefix = _resolve_stack_prefix(device, device_interfaces)
+
+        for tmpl in templates:
+            target_name = _build_interface_name(tmpl, stack_prefix)
+            interface_key = f"{device.id}:{target_name}"
+
+            # Idempotency check: skip if it already exists
+            if interface_key in cached_interfaces:
+                continue
+
+            payload = {
+                'device': device.id,
+                'name': target_name,
+                'type': tmpl.type.value if hasattr(tmpl.type, 'value') else tmpl.type,
+                'enabled': tmpl.enabled,
+                'mgmt_only': tmpl.mgmt_only,
+                'description': tmpl.description or '',
+            }
+
+            if getattr(tmpl, 'label', None):
+                payload['label'] = tmpl.label
+            if getattr(tmpl, 'poe_mode', None):
+                payload['poe_mode'] = tmpl.poe_mode.value
+            if getattr(tmpl, 'poe_type', None):
+                payload['poe_type'] = tmpl.poe_type.value
+
+            create_payloads.append(payload)
+
+    if create_payloads:
+        logger.info(f"Creating {len(create_payloads)} default interfaces from device templates...")
+        created = _bulk_create(
+            endpoint=nb_session.dcim.interfaces,
+            payloads=create_payloads,
+            kind='interface',
+        )
+        logger.info(f"Created {len(created)} default template interfaces")
+    else:
+        logger.info("All template interfaces already exist")
 
 def _normalize_interface_type(interface_type: str) -> str:
     """
@@ -93,7 +235,6 @@ def _normalize_interface_type(interface_type: str) -> str:
     
     # Return as-is if not in mapping (assume it's valid)
     return interface_type
-
 
 def delete_device_interfaces(nb_session: NetBoxApi, data: dict[str, list[dict]]) -> None:
     """

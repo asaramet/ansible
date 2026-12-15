@@ -11,6 +11,7 @@ $ pytest _get_device.py -v
 import pynetbox, yaml, logging, argparse
 
 from pathlib import Path
+from typing import Optional
 
 from pynetbox.core.api import Api as NetBoxApi
 from pynetbox.models.dcim import Devices
@@ -61,30 +62,40 @@ def _get_device(nb_session: NetBoxApi, name: str) -> Devices | None:
         logger.error(f"Error retrieving device {name}: {e}", exc_info = True)
         return None
 
-def _extract_stack_number(device_name: str, data: dict[str, str]) -> str:
+def _valid_stack_num(value) -> Optional[str]:
+    """Return a positive integer string (e.g. '1', '10'), or None if invalid/zero."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if s.isdigit() and int(s) > 0:
+        return s
+    return None
+
+def _extract_stack_number(device_name: str, data: dict[str, str]) -> Optional[str]:
     """
     Extract stack number from device name or data dictionary.
-    Args:
-        device_name: Device hostname (e.g rsgw0001-1)
-        data: Data dictionary (e.g data['modules'])
-    Return:
-        Stack number as string or None if it's not a stack
+    Returns a positive stack number as string, or None if not a stack.
     """
-    # If 'new_position' in data dict
-    if 'new_position' in data and '/' in data['new_position']:
-        return data['new_position'].split('/')[0]
-    
-    # Stack number provided in the data dict
-    if 'stack_number' in data:
-        return str(data['stack_number'])
+    # 1. 'new_position' in data dict (e.g. '10/A1')
+    new_pos = data.get('new_position')
+    if isinstance(new_pos, str) and '/' in new_pos:
+        num = _valid_stack_num(new_pos.split('/')[0])
+        if num:
+            return num
 
-    # Check the device name
+    # 2. Explicit 'stack_number' in data dict
+    num = _valid_stack_num(data.get('stack_number'))
+    if num:
+        return num
+
+    # 3. Trailing numeric segment in device_name (e.g. rsgw0001-10)
     if '-' in device_name:
-        parts = device_name.split('-')
-        last_part = parts[-1]
-        if last_part.isdigit():
-            return last_part
+        last_part = device_name.rsplit('-', 1)[-1]
+        num = _valid_stack_num(last_part)
+        if num:
+            return num
 
+    logger.debug(f"No valid stack number for device='{device_name}', data={data}")
     return None
 
 def _cache_devices(nb_session: NetBoxApi, device_names: list[str]) -> dict[str, object]:
