@@ -16,6 +16,10 @@ from pynetbox_functions import _cache_devices, _delete_netbox_obj
     
 logger = logging.getLogger(__name__)
 
+NON_STACKED_PREFIXES = ('StackPort', 'StackSub', 'Vlan', 'Loopback', 'Null', 'Mgmt')
+VC_PLACEHOLDER_RE = re.compile(r'\{vc_position(?::([^}]+))?\}')
+#VC_PLACEHOLDER_RE = re.compile(r'\{vc_position(?::[^}]+)?\}')
+
 # Interface type mapping for NetBox compatibility
 INTERFACE_TYPE_MAPPING = {
     # X2 modules (10GbE) - Common for HP ProCurve modules
@@ -57,7 +61,10 @@ def interfaces(nb_session: NetBoxApi, data: dict[str, list[dict]]) -> None:
             - 'device_interfaces': list of interfaces to create/update
             - 'tagged_vlans': list of trunk interfaces with tagged VLANs
     """
-    
+    # Step 0: Remove any leftover '{vc_position...}' placeholder interfaces
+    logger.info("=== Cleaning up unresolved placeholder interfaces ===")
+    _cleanup_placeholder_interfaces(nb_session)
+
     # Step 1: Delete interfaces if specified
     if 'delete_interfaces' in data and data['delete_interfaces']:
         logger.info("=== Starting interface deletion ===")
@@ -74,6 +81,47 @@ def interfaces(nb_session: NetBoxApi, data: dict[str, list[dict]]) -> None:
         _process_device_interfaces(nb_session, data)
     
     logger.info("=== Interface management completed ===")
+
+def _cleanup_placeholder_interfaces(
+    nb_session: NetBoxApi,
+    hostnames: Optional[list[str]] = None,
+) -> None:
+    """
+    Delete interfaces containing unresolved '{vc_position...}' placeholders
+    (e.g. '{vc_position:1}/1/1', 'GigabitEthernet{vc_position:1}/0/1').
+
+    Args:
+        nb_session: pynetbox API session
+        hostnames: Optional list of hostnames to limit scope.
+                   If None, cleans up matching interfaces across all devices.
+    """
+    filter_kwargs: dict = {'name__ic': '{vc_position'}
+
+    if hostnames is not None:
+        if not hostnames:
+            return
+        cached_devices = _cache_devices(nb_session, hostnames)
+        if not cached_devices:
+            return
+        filter_kwargs['device_id'] = [device.id for device in cached_devices.values()]
+
+    candidates = list(nb_session.dcim.interfaces.filter(**filter_kwargs))
+    interfaces_to_delete = [
+        iface for iface in candidates
+        if VC_PLACEHOLDER_RE.search(iface.name)
+    ]
+
+    if not interfaces_to_delete:
+        logger.info("No unresolved placeholder interfaces found")
+        return
+
+    logger.info(f"Found {len(interfaces_to_delete)} placeholder interfaces to delete...")
+    for iface in interfaces_to_delete:
+        device_name = getattr(iface.device, 'name', 'unknown')
+        logger.debug(f"Marked {iface.name} on {device_name} (ID: {iface.id}) for deletion")
+
+    deleted_count = _bulk_delete_interfaces(interfaces_to_delete)
+    logger.info(f"Placeholder cleanup summary: {deleted_count} deleted")
 
 def _resolve_stack_prefix(device, device_interfaces: list[dict]) -> Optional[str]:
     """
@@ -106,14 +154,29 @@ def _resolve_stack_prefix(device, device_interfaces: list[dict]) -> Optional[str
 def _build_interface_name(template, stack_prefix: Optional[str]) -> str:
     """
     Generate the target interface name from a NetBox InterfaceTemplate.
-    Leaves management-only or already-prefixed interfaces untouched.
+    1. Resolves '{vc_position}' / '{vc_position:<default>}' placeholders.
+    2. Replaces the leading stack number in slash-based templates (e.g. 'GigabitEthernet1/0/1').
+    3. Prepends '<stack_prefix>/' to bare port numbers (e.g. Aruba '1'..'48').
     """
     raw_name = template.name
 
-    # Skip prefixing for OOB/management ports or templates that already contain '/'
-    if not stack_prefix or template.mgmt_only or '/' in raw_name:
+    # 1. Handle {vc_position} or {vc_position:1} placeholders first
+    if VC_PLACEHOLDER_RE.search(raw_name):
+        def _replace_vc(match: re.Match) -> str:
+            default_val = match.group(1) or '1'
+            return stack_prefix if stack_prefix else default_val
+
+        return VC_PLACEHOLDER_RE.sub(_replace_vc, raw_name)
+
+    if not stack_prefix or template.mgmt_only or raw_name.startswith(NON_STACKED_PREFIXES):
         return raw_name
 
+    # 2. Hardcoded slash-based templates (e.g. 'GigabitEthernet1/0/1', '1/1/1')
+    slash_match = re.match(r'^([A-Za-z-]*)\d+(/.*)$', raw_name)
+    if slash_match:
+        return f"{slash_match.group(1)}{stack_prefix}{slash_match.group(2)}"
+
+    # 3. Bare port templates (e.g. Aruba '1' -> '2/1')
     return f"{stack_prefix}/{raw_name}"
 
 def _ensure_template_interfaces(
